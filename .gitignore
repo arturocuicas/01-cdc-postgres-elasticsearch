@@ -1,0 +1,24 @@
+# Local credentials (the .env.example template is versioned)
+.env
+.env.*
+!.env.example
+
+# Rust (api/, sink/)
+target/
+
+# Front
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# Python (contract tests)
+__pycache__/
+*.pyc
+.venv/
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+.DS_Store

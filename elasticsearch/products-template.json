@@ -1,0 +1,85 @@
+{
+  "index_patterns": [
+    "products-*"
+  ],
+  "priority": 100,
+  "_meta": {
+    "description": "CDC replica of the products table. Source: postgres/initdb/02-schema.sql. To change the mapping: ./elasticsearch/reindex.sh"
+  },
+  "template": {
+    "settings": {
+      "number_of_shards": 1,
+      "number_of_replicas": 0,
+      "refresh_interval": "1s",
+      "analysis": {
+        "filter": {
+          "light_english_stemmer": {
+            "type": "stemmer",
+            "language": "light_english"
+          }
+        },
+        "analyzer": {
+          "en_text": {
+            "tokenizer": "standard",
+            "filter": [
+              "lowercase",
+              "asciifolding",
+              "light_english_stemmer"
+            ]
+          }
+        }
+      }
+    },
+    "mappings": {
+      "dynamic": "strict",
+      "properties": {
+        "id": {
+          "type": "integer"
+        },
+        "name": {
+          "type": "search_as_you_type",
+          "analyzer": "en_text",
+          "fields": {
+            "keyword": {
+              "type": "keyword"
+            }
+          }
+        },
+        "description": {
+          "type": "text",
+          "analyzer": "en_text"
+        },
+        "price": {
+          "type": "double"
+        },
+        "created_at": {
+          "type": "date"
+        },
+        "updated_at": {
+          "type": "date"
+        },
+        "_cdc": {
+          "properties": {
+            "op": {
+              "type": "keyword"
+            },
+            "lsn": {
+              "type": "long"
+            },
+            "source_ts_ms": {
+              "type": "date",
+              "format": "epoch_millis"
+            },
+            "indexed_at_ms": {
+              "type": "date",
+              "format": "epoch_millis"
+            },
+            "kafka_offset": {
+              "type": "long"
+            }
+          }
+        }
+      }
+    }
+  }
+}

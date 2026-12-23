@@ -1,0 +1,4 @@
+# Override for kafka/test.sh: the test broker publishes no ports (does not clash with the stack)
+services:
+  kafka:
+    ports: !reset []

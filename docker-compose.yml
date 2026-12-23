@@ -1,0 +1,248 @@
+name: sd01-cdc
+
+# Sub-project 01: CDC (Change Data Capture) Postgres -> Debezium -> Kafka -> Elasticsearch
+#
+#   Front --> API <--> Postgres --(WAL)--> Debezium --> Kafka --> es-sink --> Elasticsearch
+#              ^                                                                  |
+#              +------------------------------- reads ----------------------------+
+#
+# Credentials: demo values by default; to change them, copy .env.example to .env.
+# Ports: all published on 127.0.0.1 only (nothing without a password is exposed to the network).
+
+services:
+  # ---------------------------------------------------------------- Database
+  postgres:
+    image: postgres:18
+    environment:
+      # Superuser for administration only. The API uses "app" and Debezium uses "debezium"
+      # (see postgres/initdb/01-roles.sh): each with least privilege.
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: catalog
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:-app}
+      DEBEZIUM_DB_PASSWORD: ${DEBEZIUM_DB_PASSWORD:-debezium}
+    # wal_level=logical, slot limits, replication logs... (commented in the file)
+    command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf"]
+    ports: ["127.0.0.1:5432:5432"]
+    volumes:
+      # The initdb scripts only run with an empty volume: after changing them,
+      # run "docker compose down -v" to recreate the database.
+      - ./postgres/initdb:/docker-entrypoint-initdb.d:ro
+      - ./postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      # Since Postgres 18 the image stores data in /var/lib/postgresql/<version>/docker: the
+      # parent directory is mounted (so a future upgrade with pg_upgrade --link is possible)
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d catalog"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # ---------------------------------------------------------------- Kafka (KRaft, no ZooKeeper)
+  kafka:
+    image: &kafka-image apache/kafka:4.3.2
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: INTERNAL://:9092,EXTERNAL://:29092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      # Fixed cluster id: the storage is formatted with it the first time and it must match
+      # on every start to reuse the volume.
+      CLUSTER_ID: biORzj-fRASNvls8zkTEcw
+      # By default the image stores data in /tmp: without a volume, "docker compose down"
+      # would delete the topics, including the Debezium and sink offsets.
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      # Topics are created explicitly (kafka/create-topics.sh), not on first use
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      # Reserves 1 GB of heap by default; a single demo broker needs less
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
+    ports: ["127.0.0.1:29092:29092"]
+    volumes:
+      - kafkadata:/var/lib/kafka/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "/opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list >/dev/null 2>&1",
+        ]
+      interval: 10s
+      timeout: 10s
+      retries: 20
+
+  # One-shot container: creates the topics with their configuration (compaction...) and exits
+  kafka-init:
+    image: *kafka-image
+    depends_on:
+      kafka: { condition: service_healthy }
+    volumes:
+      - ./kafka:/kafka-scripts:ro
+    entrypoint: ["/bin/bash", "/kafka-scripts/create-topics.sh"]
+    restart: "no"
+
+  # ---------------------------------------------------------------- Debezium (Kafka Connect)
+  connect:
+    image: quay.io/debezium/connect:3.7.1.Final
+    depends_on:
+      kafka-init: { condition: service_completed_successfully }
+      postgres: { condition: service_healthy }
+    environment:
+      BOOTSTRAP_SERVERS: kafka:9092
+      GROUP_ID: connect-cluster
+      CONFIG_STORAGE_TOPIC: _connect_configs
+      OFFSET_STORAGE_TOPIC: _connect_offsets
+      STATUS_STORAGE_TOPIC: _connect_status
+      CONFIG_STORAGE_REPLICATION_FACTOR: 1
+      OFFSET_STORAGE_REPLICATION_FACTOR: 1
+      STATUS_STORAGE_REPLICATION_FACTOR: 1
+      # How often Connect stores the position (LSN) it has read. After a restart, at most this
+      # interval of events is reprocessed (at-least-once). Default 60 s.
+      OFFSET_FLUSH_INTERVAL_MS: 5000
+      # The connector reads the password with ${env:DEBEZIUM_DB_PASSWORD}: it is not in the
+      # JSON nor in the _connect_configs topic, and GET /connectors/<name>/config hides it.
+      CONNECT_CONFIG_PROVIDERS: env
+      CONNECT_CONFIG_PROVIDERS_ENV_CLASS: org.apache.kafka.common.config.provider.EnvVarConfigProvider
+      DEBEZIUM_DB_PASSWORD: ${DEBEZIUM_DB_PASSWORD:-debezium}
+      # By default the Connect heap can grow up to 2 GB
+      HEAP_OPTS: -Xms256m -Xmx768m
+    ports: ["127.0.0.1:8083:8083"]
+    healthcheck:
+      test:
+        ["CMD-SHELL", "curl -sf http://localhost:8083/connectors >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  # One-shot container: registers the Postgres connector in Debezium and exits
+  connect-init:
+    image: &curl-image curlimages/curl:8.24.0
+    depends_on:
+      connect: { condition: service_healthy }
+    volumes:
+      - ./debezium:/debezium:ro
+    entrypoint: ["sh", "/debezium/register.sh"]
+    restart: "no"
+
+  # ---------------------------------------------------------------- Elasticsearch
+  elasticsearch:
+    image: elasticsearch:9.5.7
+    environment:
+      discovery.type: single-node
+      # No authentication or TLS: local use only (the port is published on 127.0.0.1 only)
+      xpack.security.enabled: "false"
+      # Machine learning starts a separate native process that uses memory: not needed
+      xpack.ml.enabled: "false"
+      # es-init creates the indices with their template. Writing to an index that does not
+      # exist is an error instead of creating it with a guessed mapping.
+      action.auto_create_index: "false"
+      # With a laptop disk above 95% full, ES makes the indices read-only and the sink could
+      # not write. On a real server this protection stays enabled.
+      cluster.routing.allocation.disk.threshold_enabled: "false"
+      ES_JAVA_OPTS: -Xms512m -Xmx512m
+    ports: ["127.0.0.1:9200:9200"]
+    volumes:
+      - esdata:/usr/share/elasticsearch/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -sf 'http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=5s' >/dev/null",
+        ]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+
+  # One-shot container: index template + products-v1 index + "products" alias
+  es-init:
+    image: *curl-image
+    depends_on:
+      elasticsearch: { condition: service_healthy }
+    environment:
+      ES_URL: http://elasticsearch:9200
+    volumes:
+      - ./elasticsearch:/elasticsearch:ro
+    entrypoint: ["sh", "/elasticsearch/init.sh"]
+    restart: "no"
+
+  # ---------------------------------------------------------------- Sink: Kafka -> Elasticsearch
+  # Rust: _bulk batches, retries with backoff and a DLQ (see sink/src/processor.rs)
+  es-sink:
+    build: ./sink
+    depends_on:
+      kafka-init: { condition: service_completed_successfully }
+      es-init: { condition: service_completed_successfully }
+    environment:
+      KAFKA_BOOTSTRAP: kafka:9092
+      KAFKA_TOPIC: cdc.public.products
+      KAFKA_GROUP: es-sink
+      DLQ_TOPIC: cdc.public.products.dlq
+      ES_URL: http://elasticsearch:9200
+      # Always the alias, never the concrete index (products-vN)
+      ES_INDEX: products
+      # Batch: up to 500 messages or 100 ms after the first one (whichever comes first)
+      BATCH_MAX_SIZE: 500
+      BATCH_MAX_WAIT_MS: 100
+      # Exponential backoff with jitter: 200 ms, 400 ms, 800 ms... up to 10 s.
+      # A document with a transient error goes to the DLQ after 5 attempts; with ES down
+      # it retries without limit (not the messages' fault).
+      RETRY_INITIAL_MS: 200
+      RETRY_MAX_MS: 10000
+      RETRY_MAX_ATTEMPTS: 5
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------- API
+  api:
+    build: ./api
+    depends_on:
+      postgres: { condition: service_healthy }
+      es-init: { condition: service_completed_successfully }
+    environment:
+      DATABASE_URL: postgresql://app:${APP_DB_PASSWORD:-app}@postgres:5432/catalog
+      ES_URL: http://elasticsearch:9200
+      ES_INDEX: products
+    ports: ["127.0.0.1:8000:8000"]
+    # The image is distroless (no curl, no shell): the binary itself checks /api/health
+    healthcheck:
+      test: ["CMD", "sd01-api", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  # ---------------------------------------------------------------- Front
+  # React (Vite) built in a multi-stage image and served by nginx, which forwards /api to the API
+  front:
+    build: ./front
+    depends_on:
+      api: { condition: service_healthy }
+    # Non-root nginx listens on container port 8080
+    ports: ["127.0.0.1:3030:8080"]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # ---------------------------------------------------------------- Observability
+  kafka-ui:
+    image: kafbat/kafka-ui:v1.5.1
+    depends_on:
+      kafka: { condition: service_healthy }
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+      KAFKA_CLUSTERS_0_KAFKACONNECT_0_NAME: debezium
+      KAFKA_CLUSTERS_0_KAFKACONNECT_0_ADDRESS: http://connect:8083
+    ports: ["127.0.0.1:8080:8080"]
+
+volumes:
+  pgdata:
+  kafkadata:
+  esdata:

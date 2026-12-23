@@ -1,0 +1,4 @@
+# Override for elasticsearch/test.sh: a different port, localhost only (does not clash with the stack)
+services:
+  elasticsearch:
+    ports: !override ["127.0.0.1:19200:9200"]
